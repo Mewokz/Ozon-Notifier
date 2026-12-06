@@ -194,24 +194,47 @@ def is_cdp_alive(port: int) -> bool:
         return False
 
 
-def _set_offscreen_chrome_visibility(show: bool) -> None:
-    """Hide or restore Chrome windows positioned off-screen (-32000,-32000) without touching user's normal Chrome."""
+_HIDDEN_DESKTOP_NAME = "OzonHiddenDesktop"
+_HIDDEN_DESKTOP_HANDLE: int = 0
+_STARTED_ON_HIDDEN_DESKTOP: bool = False
+
+
+def _ensure_hidden_desktop() -> bool:
+    """Create (or keep open) an isolated invisible Win32 desktop for background browser runs."""
+    global _HIDDEN_DESKTOP_HANDLE
+    if _HIDDEN_DESKTOP_HANDLE:
+        return True
     try:
         user32 = ctypes.windll.user32
-        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-        buf = ctypes.create_unicode_buffer(256)
-        sw_cmd = 9 if show else 0  # SW_RESTORE = 9, SW_HIDE = 0
-
-        def _cb(hwnd: int, _lparam: int) -> bool:
-            user32.GetClassNameW(hwnd, buf, 256)
-            if buf.value == "Chrome_WidgetWin_1":
-                rect = (ctypes.c_long * 4)()
-                user32.GetWindowRect(hwnd, rect)
-                if rect[0] < -10000 or rect[1] < -10000:
-                    user32.ShowWindow(hwnd, sw_cmd)
+        desktop_all = 0x000F01FF
+        hdesk = user32.CreateDesktopW(_HIDDEN_DESKTOP_NAME, None, None, 0, desktop_all, None)
+        if hdesk:
+            _HIDDEN_DESKTOP_HANDLE = int(hdesk)
             return True
+    except Exception:
+        pass
+    return False
 
-        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+
+def _close_cdp_browser(port: int) -> None:
+    """Gracefully close an existing CDP-controlled browser instance."""
+    try:
+        tabs = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=1.5).json()
+        ws_url = next((t.get("webSocketDebuggerUrl") for t in tabs if t.get("webSocketDebuggerUrl")), None)
+        if not ws_url:
+            return
+
+        async def _close() -> None:
+            async with aiohttp.ClientSession() as s:
+                async with s.ws_connect(ws_url, timeout=5) as ws:
+                    c = _CDPClient(ws)
+                    try:
+                        await c.call("Browser.close")
+                    finally:
+                        await c.close()
+
+        asyncio.run(_close())
+        time.sleep(1.0)
     except Exception:
         pass
 
@@ -224,16 +247,22 @@ def ensure_browser_running(
     """Ensure dedicated browser instance with CDP is running.
 
     Returns (ok, error_message, started_new_process).
-    When interactive=False, starts Chrome minimized without stealing window focus.
+    When interactive=False, launches Chrome on an isolated hidden Win32 desktop so it never steals focus.
     """
+    global _STARTED_ON_HIDDEN_DESKTOP
+
     if is_cdp_alive(port):
-        if interactive:
-            try:
-                encoded = quote(OZON_ORDERS_URL, safe="")
-                requests.put(f"http://127.0.0.1:{port}/json/new?{encoded}", timeout=2.0)
-            except Exception:
-                pass
-        return True, "OK", False
+        if interactive and _STARTED_ON_HIDDEN_DESKTOP:
+            _close_cdp_browser(port)
+            _STARTED_ON_HIDDEN_DESKTOP = False
+        else:
+            if interactive:
+                try:
+                    encoded = quote(OZON_ORDERS_URL, safe="")
+                    requests.put(f"http://127.0.0.1:{port}/json/new?{encoded}", timeout=2.0)
+                except Exception:
+                    pass
+            return True, "OK", False
 
     exe = find_browser_exe()
     if not exe:
@@ -252,15 +281,22 @@ def ensure_browser_running(
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
     ]
+    startupinfo = subprocess.STARTUPINFO()
     if interactive:
         cmd.extend(["--window-position=80,80", "--window-size=1180,860", OZON_ORDERS_URL])
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 1
+        _STARTED_ON_HIDDEN_DESKTOP = False
     else:
-        cmd.extend(["--window-position=-32000,-32000", "--window-size=1180,860", "about:blank"])
-
-    startupinfo = subprocess.STARTUPINFO()
-    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    # SW_SHOWNORMAL = 1, SW_SHOWMINNOACTIVE = 7 (never steals focus)
-    startupinfo.wShowWindow = 1 if interactive else 7
+        cmd.extend(["--window-size=1280,900", "about:blank"])
+        if _ensure_hidden_desktop():
+            startupinfo.lpDesktop = _HIDDEN_DESKTOP_NAME
+            _STARTED_ON_HIDDEN_DESKTOP = True
+        else:
+            cmd.extend(["--window-position=-32000,-32000"])
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 7
+            _STARTED_ON_HIDDEN_DESKTOP = False
 
     try:
         subprocess.Popen(
@@ -275,8 +311,6 @@ def ensure_browser_running(
     deadline = time.monotonic() + 12.0
     while time.monotonic() < deadline:
         if is_cdp_alive(port):
-            if not interactive:
-                _set_offscreen_chrome_visibility(show=False)
             return True, "OK", True
         time.sleep(0.35)
 
@@ -289,7 +323,6 @@ def open_ozon_for_user(port: int, profile_dir: Path) -> tuple[bool, str]:
     if not ok:
         return False, msg
     if not started:
-        _set_offscreen_chrome_visibility(show=True)
         try:
             resp = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2.0)
             tabs = resp.json() if resp.ok else []
@@ -630,8 +663,6 @@ async def _run_check_async(
         async with session.ws_connect(ws_url, max_msg_size=16 * 1024 * 1024) as ws:
             cdp = _CDPClient(ws)
             try:
-                if started_new:
-                    _set_offscreen_chrome_visibility(show=False)
                 await cdp.call("Page.enable")
                 await cdp.call("Runtime.enable")
                 await cdp.navigate_and_wait(OZON_ORDERS_URL, settle_seconds=3.0)
