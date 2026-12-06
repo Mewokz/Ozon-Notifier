@@ -1,0 +1,14 @@
+# Local personal data and browser session
+settings.json
+state.json
+browser_profile/
+
+# Build & Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+build/
+dist/
+*.spec
+*.zip
+*.log
