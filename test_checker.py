@@ -172,11 +172,22 @@ def test_challenge_and_summary() -> None:
     assert "Толстовка-худи" in summary
 
 
+def test_version_comparison() -> None:
+    from updater import is_newer_version, parse_version
+
+    assert parse_version("v1.1.0") == (1, 1, 0)
+    assert is_newer_version("v1.1.0", "1.0.0") is True
+    assert is_newer_version("v1.1.0", "1.1.0") is False
+    assert is_newer_version("v1.2.0", "1.1.9") is True
+    assert is_newer_version("v1.0.5", "1.1.0") is False
+
+
 def main() -> int:
     test_mixed_order_in_transit_vs_received()
     test_ready_detection_and_deduplication()
     test_excluded_address_ignored()
     test_challenge_and_summary()
+    test_version_comparison()
     print("ALL TESTS PASSED")
     return 0
 

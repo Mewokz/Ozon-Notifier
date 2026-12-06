@@ -15,6 +15,7 @@ CODE_AND_DOC_FILES = [
     "config_manager.py",
     "ozon_checker.py",
     "telegram_client.py",
+    "updater.py",
     "test_checker.py",
     "requirements.txt",
     "run_notifier.bat",

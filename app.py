@@ -7,8 +7,8 @@ import sys
 from datetime import datetime, timedelta
 from typing import Any
 
-from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PyQt5.QtCore import QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
@@ -49,6 +49,7 @@ from telegram_client import (
     format_status_summary,
     send_telegram_message,
 )
+from updater import APP_VERSION, check_github_update, download_and_launch_updater
 
 INTERVAL_OPTIONS = [
     ("5 мин", 5),
@@ -131,6 +132,34 @@ class TelegramTestWorker(QObject):
         text = format_status_summary(self.items, note=self.note)
         ok, info = send_telegram_message(token, chat_id, text)
         self.finished.emit(ok, info)
+
+
+class UpdateCheckWorker(QObject):
+    """Background worker checking GitHub Releases for a newer version."""
+
+    finished = pyqtSignal(dict, bool)  # info, silent
+
+    def __init__(self, silent: bool):
+        super().__init__()
+        self.silent = silent
+
+    def run(self) -> None:
+        info = check_github_update(APP_VERSION)
+        self.finished.emit(info, self.silent)
+
+
+class UpdateApplyWorker(QObject):
+    """Background worker downloading and applying a new .exe release."""
+
+    finished = pyqtSignal(bool, str)
+
+    def __init__(self, download_url: str):
+        super().__init__()
+        self.download_url = download_url
+
+    def run(self) -> None:
+        ok, msg = download_and_launch_updater(self.download_url)
+        self.finished.emit(ok, msg)
 
 
 DARK_STYLESHEET = """
@@ -338,12 +367,15 @@ class MainWindow(QMainWindow):
         self._worker: QObject | None = None
         self._tg_thread: QThread | None = None
         self._tg_worker: QObject | None = None
+        self._upd_thread: QThread | None = None
+        self._upd_worker: QObject | None = None
+        self._latest_update_info: dict[str, Any] | None = None
         self._last_gate_alert: str = ""
         self._next_check_at: datetime | None = None
 
         self.icon = create_app_icon()
         self.setWindowIcon(self.icon)
-        self.setWindowTitle("Ozon Notifier")
+        self.setWindowTitle(f"Ozon Notifier v{APP_VERSION}")
         self.resize(920, 660)
         self.setStyleSheet(DARK_STYLESHEET)
 
@@ -384,7 +416,7 @@ class MainWindow(QMainWindow):
         header_layout.setContentsMargins(14, 12, 14, 12)
 
         title_col = QVBoxLayout()
-        title_lbl = QLabel("Ozon Notifier")
+        title_lbl = QLabel(f"Ozon Notifier v{APP_VERSION}")
         title_lbl.setFont(QFont("Segoe UI", 15, QFont.Bold))
         self.meta_lbl = QLabel(self._format_meta_text())
         self.meta_lbl.setStyleSheet("color: #9BA3B5; font-size: 12px;")
@@ -416,10 +448,14 @@ class MainWindow(QMainWindow):
         self.btn_test_tg = QPushButton("📨 Сводка / Тест в ТГ")
         self.btn_test_tg.clicked.connect(self.on_send_test_summary)
 
+        self.btn_update = QPushButton("⬆️ Обновления")
+        self.btn_update.clicked.connect(self.on_check_updates_clicked)
+
         controls_layout.addWidget(self.btn_open_ozon)
         controls_layout.addWidget(self.btn_check_now)
         controls_layout.addWidget(self.btn_tg_setup)
         controls_layout.addWidget(self.btn_test_tg)
+        controls_layout.addWidget(self.btn_update)
         controls_layout.addStretch(1)
         main_layout.addLayout(controls_layout)
 
@@ -739,6 +775,114 @@ class MainWindow(QMainWindow):
             self._append_log(f"Не удалось отправить сводку в Telegram: {info}")
             QMessageBox.warning(self, "Telegram", f"Ошибка отправки: {info}")
 
+    def on_check_updates_clicked(self) -> None:
+        if self._latest_update_info and self._latest_update_info.get("has_update"):
+            self._prompt_install_update(self._latest_update_info)
+            return
+        self._start_update_check(silent=False)
+
+    def _start_update_check(self, silent: bool = True) -> None:
+        if self._upd_thread is not None:
+            return
+        if not silent:
+            self.btn_update.setEnabled(False)
+            self._append_log("Проверяю обновления на GitHub...")
+
+        self._upd_thread = QThread()
+        self._upd_worker = UpdateCheckWorker(silent=silent)
+        self._upd_worker.moveToThread(self._upd_thread)
+        self._upd_thread.started.connect(self._upd_worker.run)
+        self._upd_worker.finished.connect(self._on_update_check_done)
+        self._upd_worker.finished.connect(self._upd_thread.quit)
+        self._upd_worker.finished.connect(self._upd_worker.deleteLater)
+        self._upd_thread.finished.connect(self._upd_thread.deleteLater)
+        self._upd_thread.finished.connect(self._clear_upd_thread)
+        self._upd_thread.start()
+
+    def _clear_upd_thread(self) -> None:
+        self._upd_thread = None
+        self._upd_worker = None
+
+    def _on_update_check_done(self, info: dict[str, Any], silent: bool) -> None:
+        self.btn_update.setEnabled(True)
+        if not info.get("ok"):
+            if not silent:
+                err = str(info.get("error") or "Не удалось проверить обновления.")
+                self._append_log(err)
+                QMessageBox.warning(self, "Обновление", err)
+            return
+
+        self._latest_update_info = info
+        if info.get("has_update"):
+            ver = info.get("latest_version", "")
+            self.btn_update.setText(f"⬆️ Обновить до v{ver}")
+            self.btn_update.setStyleSheet("background-color: #065F46; border: 1px solid #10B981; color: #ECFDF5;")
+            self._append_log(f"Доступна новая версия v{ver} на GitHub! Нажмите «⬆️ Обновить до v{ver}».")
+            if not silent:
+                self._prompt_install_update(info)
+        elif not silent:
+            self._append_log(f"Установлена актуальная версия (v{APP_VERSION}).")
+            QMessageBox.information(self, "Обновление", f"У тебя уже установлена последняя версия: v{APP_VERSION}.")
+
+    def _prompt_install_update(self, info: dict[str, Any]) -> None:
+        ver = info.get("latest_version", "")
+        notes = info.get("release_notes") or "Улучшения и исправления."
+        is_frozen = bool(info.get("is_frozen"))
+        exe_url = str(info.get("exe_download_url") or "")
+        release_url = str(info.get("release_url") or "")
+
+        if is_frozen and exe_url:
+            ans = QMessageBox.question(
+                self,
+                f"Доступна версия v{ver}",
+                f"Вышла новая версия Ozon Notifier v{ver} (сейчас v{APP_VERSION}).\n\n"
+                f"Что нового:\n{notes[:500]}\n\n"
+                "Скачать и автоматически обновить программу сейчас?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if ans == QMessageBox.Yes:
+                self._start_update_apply(exe_url)
+        else:
+            ans = QMessageBox.question(
+                self,
+                f"Доступна версия v{ver}",
+                f"Вышла новая версия Ozon Notifier v{ver} (сейчас v{APP_VERSION}).\n\n"
+                f"Что нового:\n{notes[:500]}\n\n"
+                "Открыть страницу релиза на GitHub?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if ans == QMessageBox.Yes and release_url:
+                QDesktopServices.openUrl(QUrl(release_url))
+
+    def _start_update_apply(self, download_url: str) -> None:
+        if self._upd_thread is not None:
+            return
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText("⏳ Скачиваю...")
+        self._append_log("Скачиваю обновление с GitHub Releases...")
+
+        self._upd_thread = QThread()
+        self._upd_worker = UpdateApplyWorker(download_url)
+        self._upd_worker.moveToThread(self._upd_thread)
+        self._upd_thread.started.connect(self._upd_worker.run)
+        self._upd_worker.finished.connect(self._on_update_apply_done)
+        self._upd_worker.finished.connect(self._upd_thread.quit)
+        self._upd_worker.finished.connect(self._upd_worker.deleteLater)
+        self._upd_thread.finished.connect(self._upd_thread.deleteLater)
+        self._upd_thread.finished.connect(self._clear_upd_thread)
+        self._upd_thread.start()
+
+    def _on_update_apply_done(self, ok: bool, msg: str) -> None:
+        self._append_log(msg)
+        if ok:
+            QTimer.singleShot(300, self._quit_app)
+        else:
+            self.btn_update.setEnabled(True)
+            self.btn_update.setText("⬆️ Обновления")
+            QMessageBox.warning(self, "Ошибка обновления", msg)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Ozon Notifier")
@@ -756,12 +900,25 @@ def main() -> int:
             assert win.tray is not None
             assert win.table is not None
             print("SMOKE_TEST_OK")
-            app.quit()
+            win._quit_app()
 
         QTimer.singleShot(400, _finish_smoke)
+    else:
+        QTimer.singleShot(3500, lambda: win._start_update_check(silent=True))
 
     return app.exec_()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        from config_manager import APP_DIR
+        try:
+            (APP_DIR / "ozon_notifier_crash.log").write_text(traceback.format_exc(), encoding="utf-8")
+        except Exception:
+            pass
+        raise SystemExit(1)
