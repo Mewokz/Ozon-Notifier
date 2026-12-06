@@ -16,6 +16,7 @@ else:
 SETTINGS_FILE = APP_DIR / "settings.json"
 STATE_FILE = APP_DIR / "state.json"
 BROWSER_PROFILE_DIR = APP_DIR / "browser_profile"
+BROWSER_BIN_DIR = APP_DIR / "browser_bin"
 ANTIGRAVITY_TG_CONFIG = Path.home() / ".gemini" / "config" / "plugins" / "telegram" / "config.json"
 
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"

@@ -2,6 +2,7 @@
 settings.json
 state.json
 browser_profile/
+browser_bin/
 
 # Build & Python artifacts
 __pycache__/

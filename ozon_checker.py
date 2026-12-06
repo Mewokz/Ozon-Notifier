@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,8 @@ from urllib.parse import parse_qs, quote, urlparse
 
 import aiohttp
 import requests
+
+from config_manager import BROWSER_BIN_DIR
 
 OZON_ORDERS_URL = "https://www.ozon.ru/my/orderlist/"
 
@@ -107,20 +110,79 @@ class CheckResult:
     items: list[dict[str, Any]] = field(default_factory=list)
 
 
+CHROME_FOR_TESTING_API = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
+
+
 def find_browser_exe() -> str | None:
-    """Locate Chrome (preferred) or Edge executable on Windows."""
+    """Locate portable Chromium or any installed Chromium-based browser on Windows."""
     local_app = os.environ.get("LOCALAPPDATA", "")
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+
     candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        str(BROWSER_BIN_DIR / "chrome-win64" / "chrome.exe"),
+        str(BROWSER_BIN_DIR / "chrome.exe"),
+        os.path.join(program_files, r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(program_files_x86, r"Google\Chrome\Application\chrome.exe"),
         os.path.join(local_app, r"Google\Chrome\Application\chrome.exe"),
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        os.path.join(program_files_x86, r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(program_files, r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(local_app, r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(local_app, r"Yandex\YandexBrowser\Application\browser.exe"),
+        os.path.join(program_files, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        os.path.join(local_app, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        os.path.join(local_app, r"Programs\Opera\opera.exe"),
+        os.path.join(local_app, r"Vivaldi\Application\vivaldi.exe"),
     ]
     for path in candidates:
         if path and os.path.isfile(path):
             return path
     return None
+
+
+def ensure_portable_browser() -> tuple[str | None, str]:
+    """Download portable Google Chrome for Testing into browser_bin/ if no browser exists on the PC."""
+    existing = find_browser_exe()
+    if existing:
+        return existing, "OK"
+
+    zip_path = BROWSER_BIN_DIR / "chrome-win64.zip"
+    try:
+        BROWSER_BIN_DIR.mkdir(parents=True, exist_ok=True)
+        meta = requests.get(CHROME_FOR_TESTING_API, timeout=15)
+        if not meta.ok:
+            return None, f"Не удалось получить ссылку на портативный Chromium (HTTP {meta.status_code})."
+        downloads = meta.json().get("channels", {}).get("Stable", {}).get("downloads", {}).get("chrome", [])
+        win64_url = next((d.get("url") for d in downloads if d.get("platform") == "win64"), "")
+        if not win64_url:
+            return None, "Не найдена сборка win64 в Chrome for Testing."
+
+        with requests.get(win64_url, stream=True, timeout=180) as resp:
+            if not resp.ok:
+                return None, f"Ошибка загрузки портативного Chromium (HTTP {resp.status_code})."
+            with zip_path.open("wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        f.write(chunk)
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(BROWSER_BIN_DIR)
+        try:
+            zip_path.unlink()
+        except Exception:
+            pass
+
+        exe = find_browser_exe()
+        if exe:
+            return exe, "OK"
+        return None, "Портативный Chromium скачан, но chrome.exe не найден."
+    except Exception as exc:
+        try:
+            if zip_path.exists():
+                zip_path.unlink()
+        except Exception:
+            pass
+        return None, f"Не удалось скачать портативный браузер: {exc}"
 
 
 def is_cdp_alive(port: int) -> bool:
@@ -175,7 +237,9 @@ def ensure_browser_running(
 
     exe = find_browser_exe()
     if not exe:
-        return False, "Не найден Google Chrome или Microsoft Edge.", False
+        exe, dl_err = ensure_portable_browser()
+        if not exe:
+            return False, dl_err, False
 
     profile_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
